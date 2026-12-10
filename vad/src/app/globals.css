@@ -1,0 +1,14 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body { background: #0a0f1e; }
+body { color: #e8edf7; -webkit-font-smoothing: antialiased; font-feature-settings: "tnum"; }
+
+input[type="range"] { accent-color: #60a5fa; }
+audio { width: 100%; height: 36px; color-scheme: dark; }
+::-webkit-scrollbar { height: 8px; width: 8px; }
+::-webkit-scrollbar-thumb { background: #1f2a44; border-radius: 4px; }
+.recharts-surface { outline: none; }
+.recharts-wrapper { outline: none; }
