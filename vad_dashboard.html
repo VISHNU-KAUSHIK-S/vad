@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Activity Detector</title>
+<style>
+:root{--bg:#0b0d10;--card:#12161b;--line:#1f262e;--tx:#e6e9ed;--mu:#7d8896;--ok:#4ade80;--rej:#fbbf24}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,sans-serif;padding:24px;max-width:960px;margin:auto;display:grid;gap:16px}
+header{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:18px;font-weight:600;letter-spacing:.2px}
+h2{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.8px;color:var(--mu);margin-bottom:12px}
+h2 small{text-transform:none;letter-spacing:0;font-weight:400;margin-left:8px}
+button{background:var(--ok);color:#06210f;border:0;border-radius:8px;padding:9px 16px;font:600 14px system-ui;cursor:pointer}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+#status{display:flex;align-items:center;gap:18px;transition:border-color .15s}
+#status .dot{width:14px;height:14px;border-radius:50%;background:var(--mu);flex:none;transition:.15s}
+#status b#label{font-size:30px;font-weight:650;display:block;line-height:1.1}
+#status small{color:var(--mu)}
+#status[data-s=ok]{border-color:var(--ok)}#status[data-s=ok] .dot{background:var(--ok);box-shadow:0 0 14px var(--ok)}#status[data-s=ok] #label{color:var(--ok)}
+#status[data-s=rej]{border-color:var(--rej)}#status[data-s=rej] .dot{background:var(--rej);box-shadow:0 0 14px var(--rej)}#status[data-s=rej] #label{color:var(--rej)}
+.stats{margin-left:auto;display:flex;gap:22px;color:var(--mu);font-size:13px;text-align:right}
+.stats b{display:block;font:600 24px ui-monospace,monospace;color:var(--tx)}
+canvas{width:100%;display:block}
+#spec{height:150px}#tl{height:120px}
+.row{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
+@media(max-width:700px){.row{grid-template-columns:1fr}#status{flex-wrap:wrap}}
+ul,ol{list-style:none;padding:0}
+#checks li{display:grid;grid-template-columns:1fr auto 10px;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--line);font-size:14px}
+#checks li:first-child{border:0}
+#checks span+span{font:13px ui-monospace,monospace;color:var(--mu)}
+#checks i{width:8px;height:8px;border-radius:50%;background:var(--line)}
+#checks li.p i{background:var(--ok)}#checks li.f i{background:var(--rej)}
+#log li{padding:7px 0;border-top:1px solid var(--line);font:13px ui-monospace,monospace;color:var(--mu);display:flex;justify-content:space-between}
+#log li:first-child{border:0}#log li b{color:var(--ok);font-weight:500}
+#log:empty::before{content:"No speech yet";color:var(--mu);font-size:13px}
+label{display:flex;gap:12px;align-items:center;color:var(--mu);font-size:13px}
+input{accent-color:var(--ok);flex:1;max-width:260px}
+</style>
+
+<header><h1>Voice Activity Detector</h1><button id="go">Start microphone</button></header>
+
+<section class="card" id="status" data-s="idle">
+  <i class="dot"></i>
+  <div><b id="label">Idle</b><small id="sub">Press start and allow the microphone</small></div>
+  <div class="stats"><span><b id="nseg">0</b>speech</span><span><b id="nrej">0</b>rejected</span></div>
+</section>
+
+<section class="card"><h2>Spectrum <small>0–8 kHz · shaded band = speech range</small></h2><canvas id="spec"></canvas></section>
+<section class="card"><h2>Energy <small>last few seconds · line = detection threshold</small></h2><canvas id="tl"></canvas></section>
+
+<div class="row">
+  <section class="card"><h2>Why this decision</h2>
+    <ul id="checks">
+      <li><span>Energy above noise floor</span><span></span><i></i></li>
+      <li><span>Energy in speech band (100 Hz–4 kHz)</span><span></span><i></i></li>
+      <li><span>Not noise (spectral flatness)</span><span></span><i></i></li>
+      <li><span>Not a pure tone (peak share)</span><span></span><i></i></li>
+    </ul>
+    <label style="margin-top:14px">Sensitivity<input id="sens" type="range" min="4" max="25" value="10"><span id="sensv">10 dB</span></label>
+  </section>
+  <section class="card"><h2>Speech segments</h2><ol id="log"></ol></section>
+</div>
+
+<script>
+// <dsp> pure signal logic
+const TH = {band: .7, flat: .35, peak: .8};
+function features(fd, fs) {                       // fd: analyser spectrum in dB, 1024 bins
+  const bw = fs / 2048, lo = Math.round(100 / bw), hi = Math.round(4000 / bw), n = hi - lo + 1;
+  let tot = 0, band = 0, lg = 0, mx = 0, mi = lo;
+  const P = new Float64Array(fd.length);
+  for (let i = lo; i < fd.length; i++) {
+    const p = P[i] = Math.pow(10, fd[i] / 10);
+    tot += p;
+    if (p > mx) { mx = p; mi = i; }
+    if (i <= hi) { band += p; lg += Math.log(p + 1e-20); }
+  }
+  let pk = 0; for (let i = Math.max(lo, mi - 3); i <= mi + 3 && i < fd.length; i++) pk += P[i];
+  return {ratio: band / tot, flat: Math.exp(lg / n) / (band / n + 1e-20), peak: pk / tot};
+}
+function verdict(e, floor, margin, f) {           // -> ['quiet'|'speech'|'rejected', reason]
+  if (e < floor + margin) return ['quiet', ''];
+  if (f.peak > TH.peak) return ['rejected', 'pure tone'];
+  if (f.flat > TH.flat) return ['rejected', 'noise-like sound'];
+  if (f.ratio < TH.band) return ['rejected', 'outside speech band'];
+  return ['speech', ''];
+}
+// </dsp>
+
+const $ = id => document.getElementById(id);
+const HOLD = 350, MIN = 120, N = 420, COL = {speech: '#4ade80', rejected: '#fbbf24', quiet: '#3a4450'};
+let an, fs, td, fd, floor = null, t0, margin = 10;
+const hist = [];
+let cand = null, lastSp = 0, active = false, segStart = 0, rejStart = null, rejCounted = false, rejWhy = '', nseg = 0, nrej = 0;
+
+$('sens').oninput = e => { margin = +e.target.value; $('sensv').textContent = margin + ' dB'; };
+
+$('go').onclick = async () => {
+  try {
+    // raw audio: browser "voice cleanup" would hide the very thing we are detecting
+    const s = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+    const ctx = new AudioContext(); fs = ctx.sampleRate;
+    an = ctx.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0; an.minDecibels = -120;
+    ctx.createMediaStreamSource(s).connect(an);
+    td = new Float32Array(2048); fd = new Float32Array(1024);
+    $('go').hidden = true; t0 = performance.now(); requestAnimationFrame(loop);
+  } catch (err) { $('sub').textContent = 'Microphone unavailable: ' + err.message; }
+};
+
+function loop(t) {
+  an.getFloatTimeDomainData(td); an.getFloatFrequencyData(fd);
+  let s = 0; for (const v of td) s += v * v;
+  const e = 10 * Math.log10(s / td.length + 1e-12);
+  const calibrating = t - t0 < 1000;
+  if (floor === null) floor = e;
+  const f = features(fd, fs);
+  const [v, why] = calibrating ? ['quiet', ''] : verdict(e, floor, margin, f);
+  if (calibrating || v === 'quiet') floor += (e - floor) * (e < floor ? .1 : .01); // floor tracks only when idle
+
+  // onset needs MIN ms of consecutive speech frames, release needs HOLD ms of none
+  if (v === 'speech') {
+    cand ??= t; lastSp = t;
+    if (!active && t - cand >= MIN) { active = true; segStart = cand; nseg++; }
+  } else if (!active) cand = null;
+  if (active && t - lastSp > HOLD) {
+    active = false; cand = null;
+    const li = document.createElement('li');
+    li.innerHTML = `<span>${new Date().toLocaleTimeString()}</span><b>${((lastSp - segStart) / 1000).toFixed(1)} s</b>`;
+    $('log').prepend(li); while ($('log').children.length > 6) $('log').lastChild.remove();
+  }
+  if (v === 'rejected' && !active) {
+    rejStart ??= t; rejWhy = why;
+    if (!rejCounted && t - rejStart >= MIN) { rejCounted = true; nrej++; }
+  } else { rejStart = null; rejCounted = false; }
+
+  const st = calibrating ? ['idle', 'Calibrating…', 'Stay quiet for a second']
+    : active ? ['ok', 'Speech', 'Voice detected']
+    : rejCounted ? ['rej', 'Rejected', 'Not speech: ' + rejWhy]
+    : ['idle', 'Silence', 'Listening'];
+  $('status').dataset.s = st[0]; $('label').textContent = st[1]; $('sub').textContent = st[2];
+  $('nseg').textContent = nseg; $('nrej').textContent = nrej;
+
+  const c = $('checks').children, set = (i, txt, ok) => { c[i].children[1].textContent = txt; c[i].className = ok ? 'p' : 'f'; };
+  set(0, `${(e - floor) >= 0 ? '+' : ''}${(e - floor).toFixed(0)} dB / ≥${margin}`, e >= floor + margin);
+  set(1, `${(f.ratio * 100).toFixed(0)}% / ≥${TH.band * 100}%`, f.ratio >= TH.band);
+  set(2, `${f.flat.toFixed(2)} / <${TH.flat}`, f.flat < TH.flat);
+  set(3, `${(f.peak * 100).toFixed(0)}% / <${TH.peak * 100}%`, f.peak < TH.peak);
+
+  hist.push({e, th: floor + margin, v: active && v !== 'rejected' ? 'speech' : v}); if (hist.length > N) hist.shift();
+  draw(v);
+  requestAnimationFrame(loop);
+}
+
+function fit(c) {
+  const r = devicePixelRatio, w = c.clientWidth * r, h = c.clientHeight * r;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const g = c.getContext('2d'); g.clearRect(0, 0, w, h); return [g, w, h];
+}
+
+function draw(v) {
+  let [g, W, H] = fit($('spec'));
+  const bw = fs / 2048, nb = Math.floor(8000 / bw), col = active ? COL.speech : COL[v === 'rejected' ? 'rejected' : 'quiet'];
+  g.fillStyle = 'rgba(74,222,128,.07)'; g.fillRect(100 / 8000 * W, 0, 3900 / 8000 * W, H);
+  g.beginPath(); g.moveTo(0, H);
+  for (let i = 0; i <= nb; i++) g.lineTo(i / nb * W, H - Math.min(1, Math.max(0, (fd[i] + 110) / 90)) * H);
+  g.lineTo(W, H); g.fillStyle = col + '55'; g.fill(); g.strokeStyle = col; g.lineWidth = 1.5 * devicePixelRatio; g.stroke();
+
+  [g, W, H] = fit($('tl'));
+  const y = e => H - Math.min(1, Math.max(0, (e + 90) / 80)) * H, w = W / N;
+  hist.forEach((h, k) => { g.fillStyle = COL[h.v]; g.fillRect(k * w, y(h.e), w + .5, H - y(h.e)); });
+  g.beginPath(); hist.forEach((h, k) => g[k ? 'lineTo' : 'moveTo'](k * w, y(h.th)));
+  g.strokeStyle = '#e6e9ed'; g.setLineDash([6, 5]); g.lineWidth = devicePixelRatio; g.stroke(); g.setLineDash([]);
+}
+</script>
